@@ -16,10 +16,7 @@ namespace {
     constexpr int kMouseLeft = 1;
     std::atomic<bool> g_mouseLmbHeld{false};
     std::atomic<bool> g_destroyHeld{false};
-
     void* g_lastGameMode = nullptr;
-    void* g_lastArg2 = nullptr;
-    void* g_lastArg3 = nullptr;
 
     std::chrono::steady_clock::time_point g_nextClickTime{};
     std::mt19937 g_rng{std::random_device{}()};
@@ -44,14 +41,10 @@ bool AutoSprintModule::onMouseEvent(int button, bool isDown) {
 }
 
 void AutoSprintModule::onInit() {
-    // Запоминаем gameMode и аргументы из реальной атаки игрока
     bedrocktools::events::bus().subscribe<bedrocktools::events::AttackEvent>([](auto& event) {
         if (event.gameMode) g_lastGameMode = event.gameMode;
-        g_lastArg2 = event.argument2;
-        g_lastArg3 = event.argument3;
     });
 
-    // Ловим начало/конец зажатия кнопки удара (работает и для мыши, и для кнопок Pojav)
     bedrocktools::events::bus().subscribe<bedrocktools::events::GameModeActionEvent>([this](auto& event) {
         if (event.gameMode) {
             g_lastGameMode = event.gameMode;
@@ -60,7 +53,8 @@ void AutoSprintModule::onInit() {
             g_destroyHeld.store(false, std::memory_order_relaxed);
             return;
         }
-        if (event.action == bedrocktools::events::GameModeAction::StartDestroyBlock) {
+        if (event.action == bedrocktools::events::GameModeAction::StartDestroyBlock ||
+            event.action == bedrocktools::events::GameModeAction::Attack) {
             g_destroyHeld.store(true, std::memory_order_relaxed);
             g_nextClickTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_delayDist(g_rng));
         } else if (event.action == bedrocktools::events::GameModeAction::StopDestroyBlock) {
@@ -71,23 +65,22 @@ void AutoSprintModule::onInit() {
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerPreTickEvent>([this](auto& event) {
         if (!enabled || !event.player) return;
 
-        // 1. Включаем автоспринт
+        // 1. Автоспринт
         auto* input = bedrocktools::sdk::moveInputComponent(event.player);
         if (input) {
             input->mRawInputState.set(MoveInputState::Flag::SprintDown, true);
         }
 
-        // 2. Проверяем удержание ЛКМ / кнопки удара
+        // 2. Проверяем, зажата ли ЛКМ или кнопка удара
         bool holding = g_mouseLmbHeld.load(std::memory_order_relaxed) ||
                        g_destroyHeld.load(std::memory_order_relaxed);
-
         if (!holding) return;
 
         auto now = std::chrono::steady_clock::now();
         if (now < g_nextClickTime) return;
         g_nextClickTime = now + std::chrono::milliseconds(g_delayDist(g_rng));
 
-        // 3. Взмах рукой (12–14 CPS)
+        // 3. Делаем взмах рукой (12–14 CPS)
         using PlayerSwingFn = bool (*)(void*, std::uint8_t);
         static auto swingFn = bedrocktools::sdk::function<PlayerSwingFn>(
             bedrocktools::memory::SignatureId::LocalPlayerSwing
@@ -96,11 +89,11 @@ void AutoSprintModule::onInit() {
             swingFn(event.player, 0);
         }
 
-        // 4. Проверяем цель под прицелом и наносим реальный удар
+        // 4. Если наведено на сущность (моба/игрока) — наносим удар с правильной сигнатурой из GameHooks.cpp
         if (g_lastGameMode != nullptr) {
             using LevelGetHitResultFn = void* (*)(void*);
             using HitResultGetEntityFn = void* (*)(void*);
-            using GameModeAttackFn = bool (*)(void*, void*, void*, void*);
+            using AttackFn = bool (*)(void*, void*, bool, const void*);
 
             static auto getHitResultFn = bedrocktools::sdk::function<LevelGetHitResultFn>(
                 bedrocktools::memory::SignatureId::LevelGetHitResult
@@ -108,10 +101,10 @@ void AutoSprintModule::onInit() {
             static auto getEntityFn = bedrocktools::sdk::function<HitResultGetEntityFn>(
                 bedrocktools::memory::SignatureId::HitResultGetEntity
             );
-            static auto survivalAttackFn = bedrocktools::sdk::function<GameModeAttackFn>(
+            static auto survivalAttackFn = bedrocktools::sdk::function<AttackFn>(
                 bedrocktools::memory::SignatureId::SurvivalModeAttack
             );
-            static auto gameModeAttackFn = bedrocktools::sdk::function<GameModeAttackFn>(
+            static auto gameModeAttackFn = bedrocktools::sdk::function<AttackFn>(
                 bedrocktools::memory::SignatureId::GameModeAttack
             );
 
@@ -125,13 +118,16 @@ void AutoSprintModule::onInit() {
                     int mType = *reinterpret_cast<int*>(
                         reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mType
                     );
-                    if (mType == 1) { // 1 = наведено на сущность (Entity)
+                    if (mType == 1) {
                         void* targetEntity = getEntityFn(hit);
+                        const void* hitPos = reinterpret_cast<const void*>(
+                            reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mPos
+                        );
                         if (targetEntity != nullptr) {
                             if (survivalAttackFn) {
-                                survivalAttackFn(g_lastGameMode, targetEntity, g_lastArg2, g_lastArg3);
+                                survivalAttackFn(g_lastGameMode, targetEntity, true, hitPos);
                             } else if (gameModeAttackFn) {
-                                gameModeAttackFn(g_lastGameMode, targetEntity, g_lastArg2, g_lastArg3);
+                                gameModeAttackFn(g_lastGameMode, targetEntity, true, hitPos);
                             }
                         }
                     }
