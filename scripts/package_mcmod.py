@@ -32,7 +32,7 @@ def build_manifest(values: dict[str, str]) -> dict[str, object]:
         "author": values["Author"],
         "description": values["Description"],
         "version": values["Version"],
-        "minecraft_versions": ["1.26.71*"],
+        "minecraft_versions": ["1.26.60*"],
         "entry": "libBedrockTools.so",
         "icon": "icon.png",
         "overwrite_files": ["icon.png", "resources/minecraft.ttf"],
