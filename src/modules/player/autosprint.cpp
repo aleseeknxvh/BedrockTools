@@ -22,7 +22,7 @@ namespace {
 
     std::chrono::steady_clock::time_point g_nextClickTime{};
     std::mt19937 g_rng{std::random_device{}()};
-    std::uniform_int_distribution<int> g_delayDist{75, 88}; // ~11.5–13.3 CPS (не кикает сервер)
+    std::uniform_int_distribution<int> g_delayDist{75, 88}; // ~11.5–13.3 CPS
 }
 
 AutoSprintModule::AutoSprintModule()
@@ -46,7 +46,6 @@ bool AutoSprintModule::onMouseEvent(int button, bool isDown) {
 }
 
 void AutoSprintModule::onInit() {
-    // Запоминаем gameMode при первом реальном ударе и запускаем удержание (и для мыши, и для Pojav)
     bedrocktools::events::bus().subscribe<bedrocktools::events::AttackEvent>([this](auto& event) {
         if (event.gameMode) g_lastGameMode = event.gameMode;
         if (!enabled || g_isSyntheticAttack.load(std::memory_order_relaxed)) return;
@@ -55,7 +54,6 @@ void AutoSprintModule::onInit() {
         g_nextClickTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_delayDist(g_rng));
     });
 
-    // Ловим начало и конец удержания кнопки удара на уровне движка игры
     bedrocktools::events::bus().subscribe<bedrocktools::events::GameModeActionEvent>([this](auto& event) {
         if (event.gameMode) g_lastGameMode = event.gameMode;
         if (!enabled) {
@@ -82,7 +80,7 @@ void AutoSprintModule::onInit() {
             input->mRawInputState.set(MoveInputState::Flag::SprintDown, true);
         }
 
-        // 2. Работаем пока зажата кнопка (срабатывает и на мыши, и на кнопках Pojav)
+        // 2. Проверяем удержание кнопки
         bool holding = g_mouseLmbHeld.load(std::memory_order_relaxed) ||
                        g_actionHeld.load(std::memory_order_relaxed);
         if (!holding) return;
@@ -112,51 +110,54 @@ void AutoSprintModule::onInit() {
             bedrocktools::memory::SignatureId::GameModeAttack
         );
 
-        // 3. Обычный взмах рукой
+        void* levelPtr = *reinterpret_cast<void**>(
+            reinterpret_cast<std::uintptr_t>(event.player) + bedrocktools::sdk::offsets::Actor::mLevel
+        );
+        if (!levelPtr || !getHitResultFn) return;
+
+        void* hit = getHitResultFn(levelPtr);
+        if (!hit) return;
+
+        int mType = *reinterpret_cast<int*>(
+            reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mType
+        );
+
+        // КРИТИЧНО: Если прицел на блоке (mType == 0), НЕ вызываем swingFn, иначе сервер кикает за спам пакетами!
+        if (mType == 0) {
+            return;
+        }
+
+        // 3. В воздухе (mType != 0 и != 1) — просто машем рукой без лишних пакетов атаки
         if (swingFn) {
             swingFn(event.player, 0);
         }
 
-        // 4. Если прицел наведен на сущность (mType == 1) в пределах 3.2 блока — проводим удар
-        // Если прицел на блоке (mType == 0) — не вызываем StopDestroyBlock, чтобы сервер не кикал за спам пакетами!
-        if (g_lastGameMode != nullptr && getHitResultFn && getEntityFn) {
-            void* levelPtr = *reinterpret_cast<void**>(
-                reinterpret_cast<std::uintptr_t>(event.player) + bedrocktools::sdk::offsets::Actor::mLevel
-            );
-            if (levelPtr) {
-                void* hit = getHitResultFn(levelPtr);
-                if (hit) {
-                    int mType = *reinterpret_cast<int*>(
-                        reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mType
-                    );
-                    if (mType == 1) {
-                        void* targetEntity = getEntityFn(hit);
-                        if (targetEntity != nullptr && targetEntity != event.player) {
-                            bedrocktools::sdk::Vec3 startPos = *reinterpret_cast<bedrocktools::sdk::Vec3*>(
-                                reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mStartPos
-                            );
-                            bedrocktools::sdk::Vec3 pos = *reinterpret_cast<bedrocktools::sdk::Vec3*>(
-                                reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mPos
-                            );
-                            float dx = startPos.x - pos.x;
-                            float dy = startPos.y - pos.y;
-                            float dz = startPos.z - pos.z;
-                            float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        // 4. Если прицел на сущности (mType == 1) в радиусе 3.2 блока — наносим удар
+        if (mType == 1 && g_lastGameMode != nullptr && getEntityFn != nullptr) {
+            void* targetEntity = getEntityFn(hit);
+            if (targetEntity != nullptr && targetEntity != event.player) {
+                bedrocktools::sdk::Vec3 startPos = *reinterpret_cast<bedrocktools::sdk::Vec3*>(
+                    reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mStartPos
+                );
+                bedrocktools::sdk::Vec3 pos = *reinterpret_cast<bedrocktools::sdk::Vec3*>(
+                    reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mPos
+                );
+                float dx = startPos.x - pos.x;
+                float dy = startPos.y - pos.y;
+                float dz = startPos.z - pos.z;
+                float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
 
-                            if (dist <= 3.2f) {
-                                const void* hitPos = reinterpret_cast<const void*>(
-                                    reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mPos
-                                );
-                                g_isSyntheticAttack.store(true, std::memory_order_relaxed);
-                                if (survivalAttackFn) {
-                                    survivalAttackFn(g_lastGameMode, targetEntity, true, hitPos);
-                                } else if (gameModeAttackFn) {
-                                    gameModeAttackFn(g_lastGameMode, targetEntity, true, hitPos);
-                                }
-                                g_isSyntheticAttack.store(false, std::memory_order_relaxed);
-                            }
-                        }
+                if (dist <= 3.2f) {
+                    const void* hitPos = reinterpret_cast<const void*>(
+                        reinterpret_cast<std::uintptr_t>(hit) + bedrocktools::sdk::offsets::HitResult::mPos
+                    );
+                    g_isSyntheticAttack.store(true, std::memory_order_relaxed);
+                    if (survivalAttackFn) {
+                        survivalAttackFn(g_lastGameMode, targetEntity, true, hitPos);
+                    } else if (gameModeAttackFn) {
+                        gameModeAttackFn(g_lastGameMode, targetEntity, true, hitPos);
                     }
+                    g_isSyntheticAttack.store(false, std::memory_order_relaxed);
                 }
             }
         }
