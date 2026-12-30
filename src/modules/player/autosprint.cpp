@@ -1,91 +1,76 @@
 #include "autosprint.hpp"
 #include <bedrocktools/events/AttackEvent.hpp>
 #include <bedrocktools/events/EventBus.hpp>
-#include <bedrocktools/events/GameModeActionEvent.hpp>
 #include <bedrocktools/events/LocalPlayerPreTickEvent.hpp>
-#include <bedrocktools/memory/Signatures.hpp>
-#include <bedrocktools/sdk/Functions.hpp>
+#include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/sdk/input/MoveInput.hpp>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
-#include <random>
 
 namespace {
-    constexpr int kMouseLeft = 1;
-    std::atomic<bool> g_mouseLmbHeld{false};
-    std::atomic<bool> g_actionHeld{false};
-
-    std::chrono::steady_clock::time_point g_nextClickTime{};
-    std::mt19937 g_rng{std::random_device{}()};
-    std::uniform_int_distribution<int> g_delayDist{75, 88}; // ~12–13 CPS
+    std::atomic<bool> g_sprintResetActive{false};
+    std::chrono::steady_clock::time_point g_sprintResumeTime{};
+    float g_prevPosY = 0.0f;
+    bool g_hasPrevPos = false;
 }
 
 AutoSprintModule::AutoSprintModule()
-    : Module("AutoSprint", "Holds sprint and auto-clicks (12-13 CPS) when holding attack.") {}
+    : Module("AutoSprint", "AutoSprint + Legit W-Tap & Trade Auto-Crit (releases sprint when falling/trading).") {}
 
-bool AutoSprintModule::onMouseEvent(int button, bool isDown) {
-    if (button == kMouseLeft) {
-        if (!enabled) {
-            g_mouseLmbHeld.store(false, std::memory_order_relaxed);
-            g_actionHeld.store(false, std::memory_order_relaxed);
-            return false;
-        }
-        g_mouseLmbHeld.store(isDown, std::memory_order_relaxed);
-        if (isDown) {
-            g_nextClickTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_delayDist(g_rng));
-        } else {
-            g_actionHeld.store(false, std::memory_order_relaxed);
-        }
-    }
+bool AutoSprintModule::onMouseEvent(int /*button*/, bool /*isDown*/) {
     return false;
 }
 
 void AutoSprintModule::onInit() {
-    bedrocktools::events::bus().subscribe<bedrocktools::events::AttackEvent>([this](auto&) {
-        if (!enabled) return;
-        g_actionHeld.store(true, std::memory_order_relaxed);
-        g_nextClickTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_delayDist(g_rng));
-    });
+    // 1. При каждом ударе по врагу запускаем короткий сброс спринта (W-Tap / Crit window на 65 мс)
+    bedrocktools::events::bus().subscribe<bedrocktools::events::AttackEvent>([this](auto& event) {
+        if (!enabled || !event.target) return;
+        g_sprintResetActive.store(true, std::memory_order_relaxed);
+        g_sprintResumeTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(65);
+    }, bedrocktools::events::EventPriority::First);
 
-    bedrocktools::events::bus().subscribe<bedrocktools::events::GameModeActionEvent>([this](auto& event) {
-        if (!enabled) {
-            g_actionHeld.store(false, std::memory_order_relaxed);
-            return;
-        }
-
-        if (event.action == bedrocktools::events::GameModeAction::StartDestroyBlock) {
-            g_actionHeld.store(true, std::memory_order_relaxed);
-            g_nextClickTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_delayDist(g_rng));
-        } else if (event.action == bedrocktools::events::GameModeAction::StopDestroyBlock ||
-                   event.action == bedrocktools::events::GameModeAction::StartBuildBlock ||
-                   event.action == bedrocktools::events::GameModeAction::UseItem) {
-            g_actionHeld.store(false, std::memory_order_relaxed);
-        }
-    });
-
+    // 2. В каждом тике проверяем движение по вертикали (падение в размене) и таймер W-Tap
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerPreTickEvent>([this](auto& event) {
         if (!enabled || !event.player) return;
 
         auto* input = bedrocktools::sdk::moveInputComponent(event.player);
-        if (input) {
-            input->mRawInputState.set(MoveInputState::Flag::SprintDown, true);
-        }
-
-        bool holding = g_mouseLmbHeld.load(std::memory_order_relaxed) ||
-                       g_actionHeld.load(std::memory_order_relaxed);
-        if (!holding) return;
+        if (!input) return;
 
         auto now = std::chrono::steady_clock::now();
-        if (now < g_nextClickTime) return;
-        g_nextClickTime = now + std::chrono::milliseconds(g_delayDist(g_rng));
 
-        using PlayerSwingFn = bool (*)(void*, std::uint8_t);
-        static auto swingFn = bedrocktools::sdk::function<PlayerSwingFn>(
-            bedrocktools::memory::SignatureId::LocalPlayerSwing
+        // Определяем, падает ли игрок вниз (после подброса от удара в размене или прыжка)
+        bool isFalling = false;
+        bedrocktools::sdk::Vec3 pos = *reinterpret_cast<bedrocktools::sdk::Vec3*>(
+            reinterpret_cast<std::uintptr_t>(event.player) + bedrocktools::sdk::offsets::Actor::mPos
         );
-        if (swingFn) {
-            swingFn(event.player, 0);
+
+        if (g_hasPrevPos) {
+            float deltaY = pos.y - g_prevPosY;
+            // Если координата Y уменьшается (игрок падает вниз), отключаем спринт для чистого крита
+            if (deltaY < -0.02f) {
+                isFalling = true;
+            }
+        }
+        g_prevPosY = pos.y;
+        g_hasPrevPos = true;
+
+        // Проверяем, активен ли сейчас сброс спринта после удара (W-Tap)
+        bool wTapHolding = false;
+        if (g_sprintResetActive.load(std::memory_order_relaxed)) {
+            if (now < g_sprintResumeTime) {
+                wTapHolding = true;
+            } else {
+                g_sprintResetActive.store(false, std::memory_order_relaxed);
+            }
+        }
+
+        // Если игрок падает в размене или идет окно W-Tap — отпускаем спринт, чтобы прошел крит 1.5x
+        if (isFalling || wTapHolding) {
+            input->mRawInputState.set(MoveInputState::Flag::SprintDown, false);
+        } else {
+            input->mRawInputState.set(MoveInputState::Flag::SprintDown, true);
         }
     }, bedrocktools::events::EventPriority::First);
 }
